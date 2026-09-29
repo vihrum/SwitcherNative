@@ -266,12 +266,10 @@ public final class KeyboardMonitor {
             if !currentWordBuffer.isEmpty {
                 currentWordBuffer.removeLast()
             } else if !lastCompletedWord.isEmpty {
-                // User deleted the delimiter after last word — reactivate it
-                lastCompletedWord.removeLast()
-                if lastCompletedWord.isEmpty {
-                    lastCompletedWord = ""
-                    lastDelimiter = ""
-                }
+                // User deleted the trailing delimiter on screen — restore the completed word to buffer!
+                currentWordBuffer = lastCompletedWord
+                lastCompletedWord = ""
+                lastDelimiter = ""
             }
             return
         }
@@ -396,14 +394,7 @@ public final class KeyboardMonitor {
 
         let currentLang = LayoutManager.shared.currentLanguage()
 
-        // 0. Selected text conversion via Accessibility API (prioritized over word buffer)
-        if let selected = TextReplacer.shared.getSelectedText(), !selected.isEmpty {
-            TextReplacer.shared.convertSelectedText(selected)
-            resetWordState()
-            return
-        }
-
-        // 1. Currently mid-word in buffer
+        // 1. Currently mid-word in buffer (Highest priority: user is actively typing a word)
         if !currentWordBuffer.isEmpty {
             let text = currentWordBuffer
             let decision = ThreeWayEngine.shared.cycleText(text, currentLanguage: currentLang)
@@ -422,6 +413,13 @@ public final class KeyboardMonitor {
                 newText: decision.convertedText,
                 targetLanguage: decision.targetLanguage
             )
+            return
+        }
+
+        // 2. Selected text conversion via Accessibility API (only when NOT typing mid-word)
+        if let selected = TextReplacer.shared.getSelectedText(), !selected.isEmpty {
+            TextReplacer.shared.convertSelectedText(selected)
+            resetWordState()
             return
         }
 
