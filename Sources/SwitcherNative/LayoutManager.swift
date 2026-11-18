@@ -78,6 +78,9 @@ public final class LayoutManager {
     }
 
     public func currentInputSource() -> TISInputSource? {
+        if !Thread.isMainThread {
+            return DispatchQueue.main.sync { self.currentInputSource() }
+        }
         guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
             return nil
         }

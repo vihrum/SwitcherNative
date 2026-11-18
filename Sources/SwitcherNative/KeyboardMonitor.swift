@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Carbon
+import IOKit
 
 public final class KeyboardMonitor {
     public static let shared = KeyboardMonitor()
@@ -13,6 +14,7 @@ public final class KeyboardMonitor {
     private var lastCompletedWord = ""
     private var lastDelimiter = ""
     private var lastCompletedWordTimestamp: TimeInterval = 0
+    private var wasAutoSwitched = false
 
     // Left Command tracking
     private var leftCmdDownTimestamp: TimeInterval = 0
@@ -27,20 +29,65 @@ public final class KeyboardMonitor {
     private var cachedFrontBundle: String? = nil
     private var isFrontAppExcluded = false
 
+    // Cached secure input PID and check time
+    private var cachedSecurePid: pid_t? = nil
+    private var lastSecurePidCheckTime: TimeInterval = 0
+
+    private func getSecureInputPID() -> pid_t? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOConsoleUsers"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+
+        guard let property = IORegistryEntryCreateCFProperty(service, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [[String: Any]] else {
+            return nil
+        }
+
+        for session in property {
+            if let onConsole = session["kCGSSessionOnConsoleKey"] as? Bool, onConsole,
+               let pid = session["kCGSSessionSecureInputPID"] as? pid_t {
+                return pid
+            }
+        }
+        return nil
+    }
+
+    private func isSecureInputActiveForFrontApp() -> Bool {
+        guard IsSecureEventInputEnabled() else {
+            cachedSecurePid = nil
+            return false
+        }
+        let now = CACurrentMediaTime()
+        if now - lastSecurePidCheckTime > 0.5 {
+            cachedSecurePid = getSecureInputPID()
+            lastSecurePidCheckTime = now
+        }
+        guard let securePid = cachedSecurePid, securePid > 0 else { return false }
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        return frontPid == securePid
+    }
+
     private let switchQueue = DispatchQueue(label: "ua.switcher.native.switchQueue", qos: .userInteractive)
 
     public var isStarted: Bool { eventTap != nil }
 
     private init() {
-        // Update exclusion cache whenever the frontmost app changes
+        if let frontApp = NSWorkspace.shared.frontmostApplication {
+            let id = frontApp.bundleIdentifier
+            self.cachedFrontBundle = id
+            self.isFrontAppExcluded = id.map { SettingsManager.shared.isAppExcluded($0) } ?? false
+        }
+
+        // Update exclusion cache whenever the frontmost app changes, and reset word state
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
         ) { [weak self] note in
-            let id = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let id = app?.bundleIdentifier ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             self?.cachedFrontBundle = id
             self?.isFrontAppExcluded = id.map { SettingsManager.shared.isAppExcluded($0) } ?? false
+            self?.resetWordState()
         }
     }
 
@@ -121,9 +168,10 @@ public final class KeyboardMonitor {
             return Unmanaged.passUnretained(event)
         }
 
-        // Cancel solo command tap on mouse clicks to avoid Cmd+Click triggering switcher
+        // Cancel solo command tap and reset word buffer on mouse clicks (cursor moved or focus changed)
         if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
             leftCmdAlone = false
+            resetWordState()
             return Unmanaged.passUnretained(event)
         }
 
@@ -137,8 +185,8 @@ public final class KeyboardMonitor {
             return Unmanaged.passUnretained(event)
         }
 
-        // Pause in password fields
-        if IsSecureEventInputEnabled() {
+        // Pause in password fields ONLY if the active frontmost application owns the secure input session
+        if isSecureInputActiveForFrontApp() {
             resetWordState()
             return Unmanaged.passUnretained(event)
         }
@@ -244,10 +292,10 @@ public final class KeyboardMonitor {
         let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
         let flags   = event.flags
 
-        // Cmd+anything = shortcut, cancel solo Cmd tap
-        if flags.contains(.maskCommand) {
+        // Cmd+anything or Ctrl+anything = shortcut/control sequence, cancel solo Cmd tap and reset buffer
+        if flags.contains(.maskCommand) || flags.contains(.maskControl) {
             leftCmdAlone = false
-            currentWordBuffer = ""
+            resetWordState()
             return
         }
 
@@ -261,15 +309,78 @@ public final class KeyboardMonitor {
             return
         }
 
+        // Return / Enter (36) — commit line: auto-switch last word if needed, then reset word state so hotkey doesn't delete across lines
+        if keyCode == 36 {
+            if !currentWordBuffer.isEmpty {
+                let word = currentWordBuffer
+                lastCompletedWord          = word
+                lastDelimiter              = ""
+                lastCompletedWordTimestamp = CACurrentMediaTime()
+                wasAutoSwitched            = false
+
+                if SettingsManager.shared.autoSwitchEnabled && !word.allSatisfy({ $0.isPunctuation || $0.isSymbol }) {
+                    checkAndAutoSwitch(word: word, delimiter: "")
+                }
+            }
+            currentWordBuffer = ""
+            return
+        }
+
+        // Tab (48) — delimiter between fields
+        if keyCode == 48 {
+            if !currentWordBuffer.isEmpty {
+                let word = currentWordBuffer
+                lastCompletedWord          = word
+                lastDelimiter              = "\t"
+                lastCompletedWordTimestamp = CACurrentMediaTime()
+                wasAutoSwitched            = false
+
+                if SettingsManager.shared.autoSwitchEnabled && !word.allSatisfy({ $0.isPunctuation || $0.isSymbol }) {
+                    checkAndAutoSwitch(word: word, delimiter: "\t")
+                }
+                currentWordBuffer = ""
+            } else {
+                lastDelimiter = "\t"
+            }
+            return
+        }
+
+        // Space (49)
+        if keyCode == 49 {
+            if !currentWordBuffer.isEmpty {
+                let word = currentWordBuffer
+                lastCompletedWord          = word
+                lastDelimiter              = " "
+                lastCompletedWordTimestamp = CACurrentMediaTime()
+                wasAutoSwitched            = false
+
+                if SettingsManager.shared.autoSwitchEnabled && !word.allSatisfy({ $0.isPunctuation || $0.isSymbol }) {
+                    checkAndAutoSwitch(word: word, delimiter: " ")
+                }
+                currentWordBuffer = ""
+            } else {
+                lastDelimiter = " "
+            }
+            return
+        }
+
         // Backspace (51)
         if keyCode == 51 {
             if !currentWordBuffer.isEmpty {
                 currentWordBuffer.removeLast()
-            } else if !lastCompletedWord.isEmpty {
-                // User deleted the trailing delimiter on screen — restore the completed word to buffer!
-                currentWordBuffer = lastCompletedWord
-                lastCompletedWord = ""
-                lastDelimiter = ""
+            } else if !lastCompletedWord.isEmpty && (CACurrentMediaTime() - lastCompletedWordTimestamp < 4.0) {
+                if !lastDelimiter.isEmpty {
+                    // User deleted the trailing delimiter on screen — restore the completed word to buffer!
+                    currentWordBuffer = lastCompletedWord
+                    lastCompletedWord = ""
+                    lastDelimiter = ""
+                } else {
+                    // Trailing delimiter was empty (e.g. mid-word conversion or already deleted).
+                    // Backspace deleted the last character of lastCompletedWord on screen!
+                    currentWordBuffer = String(lastCompletedWord.dropLast())
+                    lastCompletedWord = ""
+                    lastDelimiter = ""
+                }
             }
             return
         }
@@ -280,9 +391,9 @@ public final class KeyboardMonitor {
             return
         }
 
-        // Navigation / cursor keys — clear buffer without resetting lastCompleted
+        // Navigation / cursor keys — cursor moved, reset word state
         if keyCode == 123 || keyCode == 124 || keyCode == 125 || keyCode == 126 {  // ← → ↓ ↑
-            currentWordBuffer = ""
+            resetWordState()
             return
         }
         if keyCode == 115 || keyCode == 119 || keyCode == 116 || keyCode == 121 { // Home/End/PgUp/PgDn
@@ -295,46 +406,78 @@ public final class KeyboardMonitor {
         var chars  = [UniChar](repeating: 0, count: 4)
         event.keyboardGetUnicodeString(maxStringLength: 4, actualStringLength: &length, unicodeString: &chars)
         guard length > 0, let scalar = UnicodeScalar(chars[0]) else { return }
-        let char = Character(scalar)
 
-        // Keys that represent letters in Ukrainian layout even if ASCII punctuation:
-        // '[' -> х, ']' -> ї, ';' -> ж, '\'' -> є, ',' -> б, '.' -> ю, '`' -> '
-        let isLetterKeyInUa = (char == "'" || char == "[" || char == "]" || char == ";" ||
-                               char == "," || char == "." || char == "/" || char == "`" ||
-                               char == "’" || char == "«" || char == "»")
-
-        let isWhitespaceOrReturn = (keyCode == 49)   // space
-                                || (keyCode == 36)   // return
-                                || (keyCode == 48)   // tab
-                                || char.isWhitespace
-
-        let currentLang = LayoutManager.shared.currentLanguage()
-        let isDelimiter: Bool
-        if isWhitespaceOrReturn {
-            isDelimiter = true
-        } else if currentLang == .english && (char == "." || char == "," || char == "!" || char == "?" || char == ":") {
-            // When in English, if the buffer forms a recognized English word, period/comma is delimiter
-            if !currentWordBuffer.isEmpty && ThreeWayEngine.shared.isValidWord(currentWordBuffer, locale: "en") {
-                isDelimiter = true
-            } else {
-                isDelimiter = false
-            }
-        } else {
-            isDelimiter = !isLetterKeyInUa && (char.isPunctuation || char.isSymbol)
+        // Ignore ASCII control characters (0x00...0x1F, 0x7F)
+        if scalar.value < 0x20 || scalar.value == 0x7F {
+            return
         }
 
-        if isDelimiter {
+        let char = Character(scalar)
+
+        if char.isWhitespace {
             if !currentWordBuffer.isEmpty {
                 let word = currentWordBuffer
-                lastCompletedWord      = word
-                lastDelimiter          = String(char)
+                lastCompletedWord          = word
+                lastDelimiter              = String(char)
                 lastCompletedWordTimestamp = CACurrentMediaTime()
+                wasAutoSwitched            = false
 
-                if SettingsManager.shared.autoSwitchEnabled {
+                if SettingsManager.shared.autoSwitchEnabled && !word.allSatisfy({ $0.isPunctuation || $0.isSymbol }) {
                     checkAndAutoSwitch(word: word, delimiter: String(char))
                 }
                 currentWordBuffer = ""
+            } else {
+                lastDelimiter = String(char)
             }
+            return
+        }
+
+        let currentLang = LayoutManager.shared.currentLanguage()
+
+        // Check if character should act as a punctuation delimiter for an already typed word
+        var isPunctuationDelimiter = false
+        if !currentWordBuffer.isEmpty {
+            if char == "-" {
+                // Hyphen connects compound words (e.g. будь-ласка, по-перше, full-time); do not split!
+                isPunctuationDelimiter = false
+            } else if char == ")" || char == "(" || char == "!" || char == "?" || char == "&" || char == "^" || char == "$" || char == "@" || char == "%" {
+                // Parentheses, exclamation, question marks, and Ukrainian-PC shifted punctuation keys always delimit a completed word
+                isPunctuationDelimiter = true
+            } else if currentLang == .ukrainian {
+                // In Ukrainian layout, punctuation keys are pure punctuation delimiters, never letters
+                if char == "." || char == "," || char == ":" || char == ";" || char == "\"" || char == "]" {
+                    isPunctuationDelimiter = true
+                }
+            } else if currentLang == .english {
+                // In English layout:
+                // Keys like ',', '.', '[', ']', ';', '\'', '"' correspond to Ukrainian letters ('б', 'ю', 'х', 'ї', 'ж', 'є', 'Є').
+                // If the user has typed an authentic valid English word (e.g. "hello", "good", "is", "we"),
+                // then punctuation delimits it normally.
+                // BUT if the buffer is NOT a valid English word (e.g. "lj" for "до", "pyf" for "зна", "[ks" for "хлі"),
+                // the user is typing a Ukrainian word with that letter! It must NOT delimit the word.
+                let isEnWord = ThreeWayEngine.shared.isWordValidInLanguage(currentWordBuffer, language: .english)
+                    || ThreeWayEngine.commonEnglish2LetterWords.contains(currentWordBuffer.lowercased())
+                    || (currentWordBuffer.count == 1 && (currentWordBuffer == "a" || currentWordBuffer == "A" || currentWordBuffer == "I"))
+
+                if isEnWord && (char == "." || char == "," || char == ":" || char == ";" || char == "\"" || char == "]") {
+                    isPunctuationDelimiter = true
+                } else {
+                    isPunctuationDelimiter = false
+                }
+            }
+        }
+
+        if isPunctuationDelimiter {
+            let word = currentWordBuffer
+            lastCompletedWord          = word
+            lastDelimiter              = String(char)
+            lastCompletedWordTimestamp = CACurrentMediaTime()
+            wasAutoSwitched            = false
+
+            if SettingsManager.shared.autoSwitchEnabled && !word.allSatisfy({ $0.isPunctuation || $0.isSymbol }) {
+                checkAndAutoSwitch(word: word, delimiter: String(char))
+            }
+            currentWordBuffer = ""
         } else {
             currentWordBuffer.append(char)
             // Safety cap — shouldn't happen but prevents unbounded growth
@@ -344,42 +487,41 @@ public final class KeyboardMonitor {
         }
     }
 
-    // MARK: - Auto-switch on completed word (asynchronous evaluation to protect CGEventTap timing)
+    // MARK: - Auto-switch on completed word
 
     private func checkAndAutoSwitch(word: String, delimiter: String) {
         let currentLang = LayoutManager.shared.currentLanguage()
-        let capturedWord = word
-        let capturedDelimiter = delimiter
-        let wordTimestamp = self.lastCompletedWordTimestamp
 
-        switchQueue.async { [weak self] in
-            guard let self else { return }
-            guard let decision = ThreeWayEngine.shared.evaluateWord(capturedWord, currentLanguage: currentLang) else {
-                return
-            }
-
-            DispatchQueue.main.async {
-                // If user typed further in the meantime, abort replacement to prevent corrupting input
-                guard self.lastCompletedWordTimestamp == wordTimestamp else { return }
-
-                // +1 for the delimiter character
-                let backspaceCount = capturedWord.count + 1
-                let replacementText = decision.convertedText + capturedDelimiter
-
-                #if DEBUG
-                print("[AutoSwitch] '\(capturedWord)' -> '\(decision.convertedText)' (switched to \(decision.targetLanguage.displayName))")
-                #endif
-
-                TextReplacer.shared.replaceLastWord(
-                    backspaceCount: backspaceCount,
-                    newText: replacementText,
-                    targetLanguage: decision.targetLanguage
-                )
-
-                // Update buffer so hotkey-based correction still works correctly
-                self.lastCompletedWord = decision.convertedText
-            }
+        guard let decision = ThreeWayEngine.shared.evaluateWord(word, currentLanguage: currentLang) else {
+            return
         }
+
+        let convertedDelimiter: String
+        if decision.targetLanguage == .ukrainian {
+            convertedDelimiter = KeyMapping.enToUa(delimiter)
+        } else {
+            convertedDelimiter = KeyMapping.uaToEn(delimiter)
+        }
+
+        let backspaceCount = word.count + delimiter.count
+        let replacementText = decision.convertedText + convertedDelimiter
+
+        print("[AutoSwitch] '\(word)\(delimiter)' -> '\(decision.convertedText)\(convertedDelimiter)' (switched to \(decision.targetLanguage.displayName))")
+
+        // Synchronously update buffer state so subsequent keystrokes and hotkey work seamlessly
+        self.lastCompletedWord = decision.convertedText
+        self.lastDelimiter = convertedDelimiter
+        self.lastCompletedWordTimestamp = CACurrentMediaTime()
+        self.wasAutoSwitched = true
+
+        // Switch the layout synchronously on main thread right away so the OS applies it immediately
+        LayoutManager.shared.switchTo(language: decision.targetLanguage)
+
+        TextReplacer.shared.replaceLastWord(
+            backspaceCount: backspaceCount,
+            newText: replacementText,
+            targetLanguage: decision.targetLanguage
+        )
     }
 
     // Debounce to prevent key bounce or accidental double triggering within milliseconds
@@ -394,19 +536,18 @@ public final class KeyboardMonitor {
 
         let currentLang = LayoutManager.shared.currentLanguage()
 
-        // 1. Currently mid-word in buffer (Highest priority: user is actively typing a word)
+        // 1. Currently mid-word in buffer (Highest priority: user is actively typing a word or symbol)
         if !currentWordBuffer.isEmpty {
             let text = currentWordBuffer
             let decision = ThreeWayEngine.shared.cycleText(text, currentLanguage: currentLang)
-            #if DEBUG
             print("[ForceSwitch ⌘ mid-word] '\(text)' -> '\(decision.convertedText)' (\(decision.targetLanguage.displayName))")
-            #endif
 
             // Allow repeated Command tap to undo/toggle back
             currentWordBuffer = ""
             lastCompletedWord = decision.convertedText
             lastDelimiter = ""
             lastCompletedWordTimestamp = CACurrentMediaTime()
+            wasAutoSwitched = true
 
             TextReplacer.shared.replaceLastWord(
                 backspaceCount: text.count,
@@ -417,27 +558,46 @@ public final class KeyboardMonitor {
         }
 
         // 2. Selected text conversion via Accessibility API (only when NOT typing mid-word)
-        if let selected = TextReplacer.shared.getSelectedText(), !selected.isEmpty {
-            TextReplacer.shared.convertSelectedText(selected)
-            resetWordState()
+        if let context = TextReplacer.shared.getSelectedContext(), !context.text.isEmpty {
+            print("[ForceSwitch ⌘ selection] '\(context.text)'")
+            if let decision = TextReplacer.shared.convertSelectedText(context.text, focusedElement: context.element) {
+                lastCompletedWord = decision.convertedText
+                lastCompletedWordTimestamp = CACurrentMediaTime()
+                lastDelimiter = ""
+                currentWordBuffer = ""
+                wasAutoSwitched = true
+            } else {
+                resetWordState()
+            }
             return
         }
 
-        // 2. Just finished a word (within last 8 seconds)
-        if !lastCompletedWord.isEmpty && (now - lastCompletedWordTimestamp < 8.0) {
+        // 3. Just finished a word (within last 4.0 seconds)
+        if !lastCompletedWord.isEmpty && (now - lastCompletedWordTimestamp < 4.0) {
+            let isCurrentValid = ThreeWayEngine.shared.isWordValidInLanguage(lastCompletedWord, language: currentLang)
+
+            // If the user typed a valid word in the current language and it wasn't auto-switched,
+            // pressing Command means the user simply wants to toggle the layout for the NEXT word.
+            // Do NOT touch the completed word or delete the space before the upcoming word!
+            if !wasAutoSwitched && isCurrentValid {
+                let next = LayoutManager.shared.toggleLanguage()
+                print("[ForceSwitch ⌘ toggle-only (previous word was valid)] Switched layout to \(next.displayName)")
+                resetWordState()
+                return
+            }
+
             let text  = lastCompletedWord
             let delim = lastDelimiter
             let decision = ThreeWayEngine.shared.cycleText(text, currentLanguage: currentLang)
-            #if DEBUG
             print("[ForceSwitch ⌘ last-word] '\(text)' -> '\(decision.convertedText)' (\(decision.targetLanguage.displayName))")
-            #endif
 
             // Keep updated so repeated Command tap flips it back immediately
             lastCompletedWord = decision.convertedText
             lastCompletedWordTimestamp = now
+            wasAutoSwitched = true
 
-            // backspaces = word chars + delimiter (if delimiter is non-empty and single char)
-            let delimCount = delim.isEmpty ? 0 : 1
+            // backspaces = word chars + delimiter (if delimiter is non-empty)
+            let delimCount = delim.count
             TextReplacer.shared.replaceLastWord(
                 backspaceCount: text.count + delimCount,
                 newText: decision.convertedText + delim,
@@ -446,8 +606,31 @@ public final class KeyboardMonitor {
             return
         }
 
-        // 3. No word in buffer → simply toggle the input layout cleanly without touching clipboard
-        _ = LayoutManager.shared.toggleLanguage()
+        // 4. No active word in buffer: try clipboard capture for selected text in apps where AX is disabled/unsupported (e.g. WhatsApp, Chrome, Electron), or toggle layout if no selection.
+        switchQueue.async { [weak self] in
+            guard let self else { return }
+
+            if let selectedText = TextReplacer.shared.captureSelectedTextViaClipboard(), !selectedText.isEmpty {
+                print("[ForceSwitch ⌘ selection Clipboard] '\(selectedText)'")
+                if let decision = TextReplacer.shared.convertSelectedText(selectedText) {
+                    DispatchQueue.main.async {
+                        self.lastCompletedWord = decision.convertedText
+                        self.lastCompletedWordTimestamp = CACurrentMediaTime()
+                        self.lastDelimiter = ""
+                        self.currentWordBuffer = ""
+                        self.wasAutoSwitched = true
+                    }
+                    return
+                }
+            }
+
+            // No selection found: cleanly toggle layout
+            DispatchQueue.main.async {
+                let next = LayoutManager.shared.toggleLanguage()
+                print("[ForceSwitch ⌘ toggle-only] Switched layout to \(next.displayName)")
+                self.resetWordState()
+            }
+        }
     }
 
     // MARK: - Helpers
@@ -457,5 +640,6 @@ public final class KeyboardMonitor {
         lastCompletedWord     = ""
         lastDelimiter         = ""
         lastCompletedWordTimestamp = 0
+        wasAutoSwitched       = false
     }
 }

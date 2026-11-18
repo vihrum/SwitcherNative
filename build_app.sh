@@ -21,6 +21,7 @@ swiftc -O \
     -module-cache-path "$DIR/.cache" \
     -framework Cocoa \
     -framework Carbon \
+    -framework IOKit \
     "$DIR"/Sources/SwitcherNative/*.swift \
     -o "$MACOS_DIR/SwitcherNative"
 

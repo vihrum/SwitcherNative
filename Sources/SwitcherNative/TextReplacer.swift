@@ -8,15 +8,15 @@ let kSyntheticEventMarker: Int64 = 0x5357_4954_4348  // "SWITCH"
 public final class TextReplacer {
     public static let shared = TextReplacer()
 
-    // Use hidSystemState so synthetic events are clean and not mixed with session state
-    private let eventSource = CGEventSource(stateID: .hidSystemState)
+    // Use privateState so synthetic events are clean, isolated, and do not inherit hardware modifier flags (Cmd/Option)
+    private let eventSource = CGEventSource(stateID: .privateState)
 
     private init() {}
 
     // MARK: - Word replacement
 
-    /// Deletes `backspaceCount` characters in CURRENT layout, THEN switches layout, THEN types `newText`.
-    /// This prevents dropped backspaces caused by macOS freezing input queues during layout transitions.
+    /// Deletes `backspaceCount` characters in CURRENT layout, THEN types `newText`, THEN switches layout asynchronously.
+    /// Emitting the replacement text immediately prevents transposing keystrokes typed by the user during layout switching.
     public func replaceLastWord(
         backspaceCount: Int,
         newText: String,
@@ -24,33 +24,33 @@ public final class TextReplacer {
     ) {
         guard backspaceCount > 0, !newText.isEmpty else { return }
 
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            guard let self else { return }
+        // Set barrier immediately so any incoming hardware events during replacement are protected
+        KeyboardMonitor.isReplacing = true
 
-            // Set barrier so KeyboardMonitor completely ignores all synthetic backspaces and chars
-            KeyboardMonitor.isReplacing = true
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            guard let self else {
+                KeyboardMonitor.isReplacing = false
+                return
+            }
+
             defer {
-                // Ensure barrier is released after typing finishes
-                usleep(15_000)
+                usleep(8_000)
                 KeyboardMonitor.isReplacing = false
             }
 
-            // 1. Delete the incorrect word FIRST while the application is in its current, stable state
+            // 1. Delete the incorrect word FIRST
             self.emitBackspaces(count: backspaceCount)
 
             // 2. Small settling delay after deleting
-            usleep(25_000)
+            usleep(4_000)
 
-            // 3. Switch layout on the main thread as strictly mandated by macOS Carbon / TIS API
-            DispatchQueue.main.sync {
+            // 3. Type the clean, converted text immediately via direct Unicode string
+            self.emitString(newText)
+
+            // 4. Switch layout on the main thread for subsequent user typing
+            DispatchQueue.main.async {
                 LayoutManager.shared.switchTo(language: targetLanguage)
             }
-
-            // 4. Wait for macOS WindowServer to finish applying the new input source
-            usleep(45_000)
-
-            // 5. Type the clean, converted text
-            self.emitString(newText)
         }
     }
 
@@ -74,7 +74,7 @@ public final class TextReplacer {
             guard let down = CGEvent(keyboardEventSource: src, virtualKey: 51, keyDown: true),
                   let up   = CGEvent(keyboardEventSource: src, virtualKey: 51, keyDown: false)
             else { continue }
-            // Strip modifier flags so app doesn't see Cmd+Backspace or Shift+Backspace!
+            // Explicitly clear all modifier flags so macOS doesn't interpret as Cmd+Backspace or Option+Backspace
             down.flags = []
             up.flags   = []
             down.setIntegerValueField(.eventSourceUserData, value: kSyntheticEventMarker)
@@ -82,9 +82,9 @@ public final class TextReplacer {
             
             // Post keyDown, hold briefly, then post keyUp
             down.post(tap: .cghidEventTap)
-            usleep(4_000)  // 4 ms key hold time
+            usleep(2_500)  // 2.5 ms key hold time
             up.post(tap: .cghidEventTap)
-            usleep(8_000)  // 8 ms gap between strokes (total 12ms per backspace)
+            usleep(3_500)  // 3.5 ms gap between strokes (total 6ms per backspace)
         }
     }
 
@@ -107,80 +107,165 @@ public final class TextReplacer {
         up.setIntegerValueField(.eventSourceUserData, value: kSyntheticEventMarker)
 
         down.post(tap: .cghidEventTap)
-        usleep(6_000)
+        usleep(4_000)
         up.post(tap: .cghidEventTap)
     }
 
-    public func getSelectedText() -> String? {
-        let system = AXUIElementCreateSystemWide()
-
-        var rawApp: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &rawApp) == .success,
-              let app = rawApp else { return nil }
-
-        var rawElement: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app as! AXUIElement, kAXFocusedUIElementAttribute as CFString, &rawElement) == .success,
-              let element = rawElement else { return nil }
-
-        // Must verify that there is an ACTUAL non-zero selection length!
-        // Many apps keep old text in kAXSelectedTextAttribute even when nothing is selected.
-        var rawRange: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element as! AXUIElement, kAXSelectedTextRangeAttribute as CFString, &rawRange) == .success,
-              let rangeValue = rawRange else { return nil }
-
-        var range = CFRange()
-        guard AXValueGetValue(rangeValue as! AXValue, .cfRange, &range), range.length > 0 else { return nil }
-
-        var rawText: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element as! AXUIElement, kAXSelectedTextAttribute as CFString, &rawText) == .success,
-              let text = rawText as? String, !text.isEmpty else { return nil }
-
-        return text
+    public func getSelectedContext() -> (text: String, element: AXUIElement?)? {
+        getSelectedContextViaAX()
     }
 
-    public func convertSelectedText(_ selectedText: String) {
-        let pasteboard = NSPasteboard.general
+    public func getSelectedText() -> String? {
+        getSelectedContext()?.text
+    }
 
-        // Snapshot current clipboard
-        let snapshot = pasteboard.pasteboardItems?.compactMap { item -> [NSPasteboard.PasteboardType: Data]? in
-            var dict = [NSPasteboard.PasteboardType: Data]()
-            for type in item.types {
-                if let data = item.data(forType: type) { dict[type] = data }
+    private func getSelectedContextViaAX() -> (text: String, element: AXUIElement?)? {
+        var appAx: AXUIElement? = nil
+        if let frontApp = NSWorkspace.shared.frontmostApplication {
+            appAx = AXUIElementCreateApplication(frontApp.processIdentifier)
+        }
+        if appAx == nil {
+            let system = AXUIElementCreateSystemWide()
+            var rawApp: CFTypeRef?
+            if AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &rawApp) == .success,
+               let app = rawApp {
+                appAx = (app as! AXUIElement)
             }
-            return dict.isEmpty ? nil : dict
+        }
+        guard let app = appAx else { return nil }
+
+        var rawElement: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &rawElement) == .success,
+              let element = rawElement else { return nil }
+
+        let focusedElement = (element as! AXUIElement)
+
+        // Verify selection length if range attribute is supported by the application
+        var rawRange: CFTypeRef?
+        if AXUIElementCopyAttributeValue(focusedElement, kAXSelectedTextRangeAttribute as CFString, &rawRange) == .success,
+           let rangeValue = rawRange {
+            var range = CFRange()
+            if AXValueGetValue(rangeValue as! AXValue, .cfRange, &range) {
+                if range.length == 0 {
+                    return nil
+                }
+            }
         }
 
-        // Determine conversion
+        var rawText: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focusedElement, kAXSelectedTextAttribute as CFString, &rawText) == .success,
+              let text = rawText as? String, !text.isEmpty else { return nil }
+
+        return (text, focusedElement)
+    }
+
+    public func captureSelectedTextViaClipboard() -> String? {
+        KeyboardMonitor.isReplacing = true
+        defer {
+            KeyboardMonitor.isReplacing = false
+        }
+
+        let pasteboard = NSPasteboard.general
+        let initialChangeCount = pasteboard.changeCount
+
+        emitCopyShortcut()
+
+        // Poll for pasteboard change (up to 55ms in 5ms intervals)
+        for _ in 0..<11 {
+            usleep(5_000) // 5ms
+            if pasteboard.changeCount != initialChangeCount {
+                if let text = pasteboard.string(forType: .string), !text.isEmpty {
+                    return text
+                }
+                return nil
+            }
+        }
+
+        return nil
+    }
+
+    @discardableResult
+    public func convertSelectedText(_ selectedText: String, focusedElement: AXUIElement? = nil) -> SwitchDecision? {
+        guard !selectedText.isEmpty else { return nil }
+
         let currentLang = LayoutManager.shared.currentLanguage()
         let decision    = ThreeWayEngine.shared.cycleText(selectedText, currentLanguage: currentLang)
 
-        // Switch layout, put converted text on clipboard, paste
-        LayoutManager.shared.switchTo(language: decision.targetLanguage)
-        pasteboard.clearContents()
-        pasteboard.setString(decision.convertedText, forType: .string)
-        simulateKey(keyCode: 9, flags: .maskCommand)  // Cmd+V
+        print("[TextReplacer] Converting selection '\(selectedText)' -> '\(decision.convertedText)' (\(decision.targetLanguage.displayName))")
 
-        // Restore original clipboard on main thread after paste completes
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            guard let saved = snapshot, !saved.isEmpty else { return }
-            pasteboard.clearContents()
-            for dict in saved {
-                let item = NSPasteboardItem()
-                for (type, data) in dict { item.setData(data, forType: type) }
-                pasteboard.writeObjects([item])
+        // 1. Direct Accessibility replacement:
+        // Replaces the selected text directly in the document.
+        // This is instant, atomic, and NEVER triggers macOS Smart Delete that eats adjacent spaces!
+        if let element = focusedElement {
+            var settable: DarwinBoolean = false
+            if AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success, settable.boolValue {
+                let err = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, decision.convertedText as CFTypeRef)
+                if err == .success {
+                    print("[TextReplacer] Direct AX replacement succeeded without keystrokes!")
+                    DispatchQueue.main.async {
+                        LayoutManager.shared.switchTo(language: decision.targetLanguage)
+                    }
+                    return decision
+                }
             }
         }
+
+        // 2. Fallback for elements where AXSelectedText is not directly settable:
+        // Use clipboard paste (Cmd+V) over the selection instead of Backspace + emitString.
+        let doPaste = { [weak self] in
+            guard let self else { return }
+
+            KeyboardMonitor.isReplacing = true
+            defer {
+                usleep(15_000)
+                KeyboardMonitor.isReplacing = false
+            }
+
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(decision.convertedText, forType: .string)
+
+            self.emitPasteShortcut()
+
+            DispatchQueue.main.async {
+                LayoutManager.shared.switchTo(language: decision.targetLanguage)
+            }
+        }
+
+        if Thread.isMainThread {
+            DispatchQueue.global(qos: .userInteractive).async(execute: doPaste)
+        } else {
+            doPaste()
+        }
+
+        return decision
     }
 
-    private func simulateKey(keyCode: CGKeyCode, flags: CGEventFlags) {
-        guard let down = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true),
-              let up   = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false)
+    private func emitCopyShortcut() {
+        let src = eventSource
+        guard let down = CGEvent(keyboardEventSource: src, virtualKey: 8, keyDown: true), // 8 = 'c'
+              let up   = CGEvent(keyboardEventSource: src, virtualKey: 8, keyDown: false)
         else { return }
-        down.flags = flags
-        up.flags   = flags
+        down.flags = .maskCommand
+        up.flags   = .maskCommand
         down.setIntegerValueField(.eventSourceUserData, value: kSyntheticEventMarker)
         up.setIntegerValueField(.eventSourceUserData, value: kSyntheticEventMarker)
         down.post(tap: .cghidEventTap)
+        usleep(4_000)
+        up.post(tap: .cghidEventTap)
+    }
+
+    private func emitPasteShortcut() {
+        let src = eventSource
+        guard let down = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true), // 9 = 'v'
+              let up   = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: false)
+        else { return }
+        down.flags = .maskCommand
+        up.flags   = .maskCommand
+        down.setIntegerValueField(.eventSourceUserData, value: kSyntheticEventMarker)
+        up.setIntegerValueField(.eventSourceUserData, value: kSyntheticEventMarker)
+        down.post(tap: .cghidEventTap)
+        usleep(4_000)
         up.post(tap: .cghidEventTap)
     }
 }

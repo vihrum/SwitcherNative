@@ -4,6 +4,7 @@
 .LSOverride
 
 # Build artifacts & Cache
+.build/
 .cache/
 build/
 DerivedData/
