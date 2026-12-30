@@ -251,7 +251,7 @@ public final class ThreeWayEngine {
         "time", "person", "year", "way", "day", "thing", "man", "world",
         "life", "hand", "part", "child", "eye", "woman", "place", "work",
         "week", "case", "point", "government", "company", "number", "group",
-        "problem", "fact"
+        "problem", "fact", "mail", "email"
     ]
 
     public static let ukrainianSpecificChars: Set<Character> = [
@@ -267,6 +267,7 @@ public final class ThreeWayEngine {
         "react", "vue", "angular", "node", "npm", "yarn", "rust", "golang",
         "figma", "slack", "zoom", "notion", "jira", "confluence", "trello",
         "online", "offline", "login", "logout", "signin", "signup", "email",
+        "gmail", "mail", "outlook", "icloud", "yahoo", "inbox", "proton", "protonmail",
         "wifi", "bluetooth", "vpn", "proxy", "server", "client", "api", "json",
         "meld", "vita", "rev", "telecall", "route", "router", "routes", "routing",
         "usdt", "btc", "eth", "trx", "sol", "bnb", "xrp", "ton", "usd", "eur", "euro", "uah", "pln"
@@ -279,6 +280,133 @@ public final class ThreeWayEngine {
         "sdk", "cli", "gui", "ide", "orm", "crud", "jwt", "rest", "soap", "rpc",
         "grpc", "aws", "gcp", "azure", "ci", "cd", "mr", "usa", "uk"
     ]
+
+    // MARK: - Code & Technical Token Filtering
+
+    public static func isCodeOrTechnicalToken(_ word: String) -> Bool {
+        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        // 1. Snake case (contains '_')
+        if trimmed.contains("_") { return true }
+
+        // 2. Paths, URLs, and web links
+        if trimmed.contains("://") || trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") || trimmed.hasPrefix("./") || trimmed.hasPrefix("../") || trimmed.hasPrefix("www.") {
+            return true
+        }
+
+        // 3. Email addresses (e.g. "name@domain.com")
+        if trimmed.contains("@") {
+            return true
+        }
+
+        // 4. Technical file extensions and common web domain endings
+        let techExtensions = [
+            ".com", ".org", ".net", ".io", ".ua", ".dev", ".app", ".ai", ".me", ".info",
+            ".edu", ".gov", ".mil", ".uk", ".de", ".co", ".xyz",
+            ".swift", ".ts", ".js", ".py", ".json", ".yaml", ".yml", ".md", ".sh", ".cpp",
+            ".h", ".c", ".go", ".rs", ".java", ".kt", ".css", ".html", ".sql", ".xml", ".plist"
+        ]
+        let lower = trimmed.lowercased()
+        for ext in techExtensions {
+            if lower.hasSuffix(ext) { return true }
+        }
+
+        // 5. CamelCase, PascalCase, or mixed-case identifiers (e.g. "isWordValid", "ViewController", "APIClient", "iPhone")
+        // In natural human language, words can be lowercase, Titlecase, or ALL-CAPS (e.g. "ФІК", "ASR", "USA", "ЗСУ").
+        // An identifier is only CamelCase/mixed-case if it contains BOTH lowercase and uppercase letters,
+        // with an uppercase letter occurring after the first character.
+        if trimmed.count >= 2 {
+            let afterFirst = trimmed.dropFirst()
+            if trimmed.contains(where: { $0.isLowercase }) && afterFirst.contains(where: { $0.isUppercase }) {
+                return true
+            }
+        }
+
+        // 5. Code operators and programming symbols
+        let codeSymbols = ["->", "=>", "::", "!=", "==", "===", "&&", "||", "$", "0x"]
+        for sym in codeSymbols {
+            if trimmed.contains(sym) { return true }
+        }
+
+        // 6. Number mixed with unit (e.g. "100px", "12rem", "500ms", "100mb", "4k", "1080p")
+        if let first = trimmed.first, first.isNumber {
+            let digits = trimmed.prefix(while: { $0.isNumber })
+            let rest = trimmed.dropFirst(digits.count).lowercased()
+            let units: Set<String> = [
+                "px", "em", "rem", "pt", "vh", "vw", "%", "ms", "s", "min", "h",
+                "kb", "mb", "gb", "tb", "hz", "khz", "mhz", "ghz", "k", "p", "fps", "dpi", "deg"
+            ]
+            if units.contains(String(rest)) { return true }
+        }
+
+        return false
+    }
+
+    // MARK: - N-Gram & Impossible Letter Sequences
+
+    public static func hasImpossibleCyrillicSequences(_ word: String) -> Bool {
+        let lower = word.lowercased()
+        guard lower.count >= 2 else { return false }
+
+        // Starts with ь or ъ
+        if lower.hasPrefix("ь") || lower.hasPrefix("ъ") { return true }
+
+        // ь or ъ after vowel, or double soft signs
+        let vowels: Set<Character> = ["а", "е", "є", "и", "і", "ї", "о", "у", "ю", "я", "ы", "э"]
+        var prev: Character? = nil
+        for ch in lower {
+            if let p = prev {
+                if (ch == "ь" || ch == "ъ") && vowels.contains(p) { return true }
+                if (p == "ь" || p == "ъ") && (ch == "ь" || ch == "ъ") { return true }
+            }
+            prev = ch
+        }
+
+        // Impossible clusters in Cyrillic
+        let impossible = ["ддщ", "пткщ", "вф", "гх", "хг", "чщ", "жш", "шж"]
+        for imp in impossible {
+            if lower.contains(imp) { return true }
+        }
+
+        // Й at word start followed by consonant
+        if lower.hasPrefix("й") && lower.count > 1 {
+            let second = lower[lower.index(after: lower.startIndex)]
+            let consonants: Set<Character> = ["б", "в", "г", "ґ", "д", "ж", "з", "к", "л", "м", "н", "п", "р", "с", "т", "ф", "х", "ц", "ч", "ш", "щ"]
+            if consonants.contains(second) { return true }
+        }
+        return false
+    }
+
+    public static func hasImpossibleLatinSequences(_ word: String) -> Bool {
+        let lower = word.lowercased()
+        guard lower.count >= 2 else { return false }
+
+        let vowels: Set<Character> = ["a", "e", "i", "o", "u", "y"]
+
+        // 5 or more consecutive consonants (excluding legitimate suffixes like -ngths, -ngsts)
+        var consonantStreak = 0
+        for ch in lower {
+            if ch.isLetter && !vowels.contains(ch) {
+                consonantStreak += 1
+                if consonantStreak >= 5 {
+                    if !lower.hasSuffix("ngths") && !lower.hasSuffix("ngsts") {
+                        return true
+                    }
+                }
+            } else {
+                consonantStreak = 0
+            }
+        }
+
+        // Impossible Latin bigrams
+        let impossibleBigrams = ["vj", "zk", "yq", "xq", "jx", "vf", "wz", "zq", "qj", "qx", "qz", "qk"]
+        for imp in impossibleBigrams {
+            if lower.contains(imp) { return true }
+        }
+
+        return false
+    }
 
     // MARK: - Spell check with script safety check
 
@@ -359,8 +487,14 @@ public final class ThreeWayEngine {
 
     public func isWordValidInLanguage(_ word: String, language: SupportedLanguage) -> Bool {
         if language == .english {
+            if word.count >= 2 && ThreeWayEngine.hasImpossibleLatinSequences(word) && !ThreeWayEngine.knownAcronyms.contains(word.lowercased()) {
+                return false
+            }
             return isValidWord(word, locale: resolvedEnLocale)
         } else {
+            if word.count >= 2 && ThreeWayEngine.hasImpossibleCyrillicSequences(word) {
+                return false
+            }
             if isValidWord(word, locale: resolvedUkLocale) {
                 return true
             }
@@ -377,6 +511,11 @@ public final class ThreeWayEngine {
     public func evaluateWord(_ word: String, currentLanguage: SupportedLanguage) -> SwitchDecision? {
         let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+
+        // Block auto-switch on code, URLs, variables, camelCase, snake_case, etc.
+        if ThreeWayEngine.isCodeOrTechnicalToken(trimmed) {
+            return nil
+        }
 
         // 1-letter standalone words / characters:
         if trimmed.count == 1 {
@@ -571,22 +710,55 @@ public final class ThreeWayEngine {
     public func cycleText(_ text: String, currentLanguage: SupportedLanguage) -> SwitchDecision {
         // 1. Single character conversion for letter-punctuation keys (e.g. '.' <-> 'ю', ',' <-> 'б', '"' <-> '@')
         if text.count == 1, let ch = text.first {
-            // Ukrainian '"' (Shift+2 on Ukrainian-PC layout) <-> English '@' (Shift+2 on US layout)
-            if ch == "\"" {
-                if currentLanguage == .ukrainian {
-                    return SwitchDecision(targetLanguage: .english, convertedText: "@")
-                } else {
-                    return SwitchDecision(targetLanguage: .ukrainian, convertedText: "Є")
+            // Number row shifted symbols (US keyboard <-> Ukrainian-PC layout)
+            if currentLanguage == .ukrainian {
+                switch ch {
+                case "№": return SwitchDecision(targetLanguage: .english, convertedText: "#")
+                case ";": return SwitchDecision(targetLanguage: .english, convertedText: "$")
+                case "%": return SwitchDecision(targetLanguage: .english, convertedText: "%")
+                case ":": return SwitchDecision(targetLanguage: .english, convertedText: "^")
+                case "?": return SwitchDecision(targetLanguage: .english, convertedText: "&")
+                case "\"": return SwitchDecision(targetLanguage: .english, convertedText: "@")
+                case "@": return SwitchDecision(targetLanguage: .ukrainian, convertedText: "\"")
+                case "#": return SwitchDecision(targetLanguage: .ukrainian, convertedText: "№")
+                case "$": return SwitchDecision(targetLanguage: .ukrainian, convertedText: ";")
+                case "^": return SwitchDecision(targetLanguage: .ukrainian, convertedText: ":")
+                case "&": return SwitchDecision(targetLanguage: .ukrainian, convertedText: "?")
+                default: break
                 }
-            } else if ch == "@" {
-                return SwitchDecision(targetLanguage: .ukrainian, convertedText: "\"")
+            } else {
+                switch ch {
+                case "#": return SwitchDecision(targetLanguage: .ukrainian, convertedText: "№")
+                case "$": return SwitchDecision(targetLanguage: .ukrainian, convertedText: ";")
+                case "%": return SwitchDecision(targetLanguage: .ukrainian, convertedText: "%")
+                case "^": return SwitchDecision(targetLanguage: .ukrainian, convertedText: ":")
+                case "&": return SwitchDecision(targetLanguage: .ukrainian, convertedText: "?")
+                case "@": return SwitchDecision(targetLanguage: .ukrainian, convertedText: "\"")
+                case "№": return SwitchDecision(targetLanguage: .english, convertedText: "#")
+                default: break
+                }
             }
 
-            if let ua = KeyMapping.letterPunctuationEnToUa[ch] {
+            if let ua = KeyMapping.mapLetterPunctuationEnToUa(ch) {
                 return SwitchDecision(targetLanguage: .ukrainian, convertedText: String(ua))
-            } else if let en = KeyMapping.letterPunctuationUaToEn[ch] {
+            } else if let en = KeyMapping.mapLetterPunctuationUaToEn(ch) {
                 return SwitchDecision(targetLanguage: .english, convertedText: String(en))
             }
+        }
+
+        // Multi-character sequence of number row shifted symbols (e.g. "###", "$$$", "№№№", ";;;", ":::")
+        let numberRowUaToEn: [Character: Character] = [
+            "№": "#", ";": "$", "%": "%", ":": "^", "?": "&", "\"": "@"
+        ]
+        let numberRowEnToUa: [Character: Character] = [
+            "#": "№", "$": ";", "%": "%", "^": ":", "&": "?", "@": "\""
+        ]
+        if currentLanguage == .ukrainian && text.allSatisfy({ numberRowUaToEn[$0] != nil }) {
+            let converted = String(text.map { numberRowUaToEn[$0]! })
+            return SwitchDecision(targetLanguage: .english, convertedText: converted)
+        } else if currentLanguage == .english && text.allSatisfy({ numberRowEnToUa[$0] != nil }) {
+            let converted = String(text.map { numberRowEnToUa[$0]! })
+            return SwitchDecision(targetLanguage: .ukrainian, convertedText: converted)
         }
 
         var cyrillicCount = 0
@@ -604,12 +776,12 @@ public final class ThreeWayEngine {
         // The user was typing a Ukrainian word and typed the final letter key while in English layout!
         if cyrillicCount > 0,
            let first = text.first, !first.isASCII,
-           let last = text.last, KeyMapping.letterPunctuationEnToUa[last] != nil {
+           let last = text.last, KeyMapping.mapLetterPunctuationEnToUa(last) != nil {
             var converted = ""
             for ch in text {
                 if ch.unicodeScalars.contains(where: { (0x0400...0x04FF).contains($0.value) }) {
                     converted.append(ch)
-                } else if let ua = KeyMapping.letterPunctuationEnToUa[ch] {
+                } else if let ua = KeyMapping.mapLetterPunctuationEnToUa(ch) {
                     converted.append(ua)
                 } else {
                     converted.append(ch)

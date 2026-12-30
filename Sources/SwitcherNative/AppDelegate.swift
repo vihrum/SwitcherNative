@@ -2,11 +2,15 @@ import Foundation
 import AppKit
 import Carbon
 
-public final class AppDelegate: NSObject, NSApplicationDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var currentLanguageItem: NSMenuItem!
+    private var secureInputItem: NSMenuItem!
     private var autoSwitchItem: NSMenuItem!
     private var wordsSubmenuItem: NSMenuItem!
+    private var secureInputTimer: Timer?
+    private var lastSecureInputEnabled: Bool?
+    private var lastSecureInputPid: pid_t?
     private var permissionRetryCount = 0
     private let maxPermissionRetries = 15
 
@@ -14,6 +18,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         setupStatusBar()
         checkPermissionsAndStart()
+
+        secureInputTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.updateSecureInputDisplay()
+        }
 
         // Observe current layout change to update menu title
         let selectedName = Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
@@ -64,6 +72,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         currentLanguageItem.isEnabled = false
         menu.addItem(currentLanguageItem)
 
+        secureInputItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        secureInputItem.isEnabled = false
+        secureInputItem.isHidden = true
+        menu.addItem(secureInputItem)
+
         menu.addItem(NSMenuItem.separator())
 
         autoSwitchItem = NSMenuItem(
@@ -100,8 +113,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Вийти", action: #selector(quitApp), keyEquivalent: "q"))
 
+        menu.delegate = self
         statusItem.menu = menu
         updateLanguageDisplay()
+        updateSecureInputDisplay(force: true)
     }
 
     private func makeExcludedWordsMenu() -> NSMenu {
@@ -184,6 +199,54 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 button.title = "UA"
             case .english:
                 button.title = "EN"
+            }
+        }
+    }
+
+    public func menuWillOpen(_ menu: NSMenu) {
+        updateSecureInputDisplay(force: true)
+    }
+
+    private func updateSecureInputDisplay(force: Bool = false) {
+        let info = KeyboardMonitor.shared.secureInputOwnerInfo()
+        if !force && lastSecureInputEnabled == info.enabled && lastSecureInputPid == info.pid {
+            return
+        }
+        lastSecureInputEnabled = info.enabled
+        lastSecureInputPid = info.pid
+
+        if info.enabled {
+            let ownerDesc: String
+            if let name = info.appName, let pid = info.pid {
+                ownerDesc = "\(name) (PID \(pid))"
+            } else if let pid = info.pid {
+                ownerDesc = "PID \(pid)"
+            } else {
+                ownerDesc = "невідомий процес"
+            }
+
+            secureInputItem.title = "🔒 Secure Input: \(ownerDesc)"
+            secureInputItem.isHidden = false
+
+            if let button = statusItem.button {
+                if let image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Secure Input Active") {
+                    image.isTemplate = true
+                    button.image = image
+                    button.imagePosition = .imageLeading
+                }
+                button.toolTip = "Автоперемикання заблоковано (Secure Input: \(ownerDesc))"
+            }
+        } else {
+            secureInputItem.isHidden = true
+            secureInputItem.title = ""
+
+            if let button = statusItem.button {
+                if let image = NSImage(systemSymbolName: "globe", accessibilityDescription: "SwitcherNative") {
+                    image.isTemplate = true
+                    button.image = image
+                    button.imagePosition = .imageLeading
+                }
+                button.toolTip = "SwitcherNative"
             }
         }
     }

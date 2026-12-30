@@ -74,7 +74,18 @@ public final class LayoutManager {
                 print("  - \(id) -> \(language(for: src).displayName)")
             }
         }
+
+        if let en = deduped.first(where: { self.language(for: $0) == .english }),
+           let ua = deduped.first(where: { self.language(for: $0) == .ukrainian }) {
+            KeyMapping.updateDynamicMapping(enSource: en, uaSource: ua)
+        }
+
         return deduped
+    }
+
+    public func inputSource(for language: SupportedLanguage) -> TISInputSource? {
+        let sources = installedKeyboardSources()
+        return sources.first { self.language(for: $0) == language }
     }
 
     public func currentInputSource() -> TISInputSource? {

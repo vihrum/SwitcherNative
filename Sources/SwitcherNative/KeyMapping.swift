@@ -1,6 +1,103 @@
 import Foundation
+import Carbon
 
 public struct KeyMapping {
+
+    // Dynamic layout mapping (generated via UCKeyTranslate from active system sources)
+    private static var dynamicEnToUa: [Character: Character] = [:]
+    private static var dynamicUaToEn: [Character: Character] = [:]
+    private static var dynamicLetterPunctEnToUa: [Character: Character] = [:]
+    private static var dynamicLetterPunctUaToEn: [Character: Character] = [:]
+    private static var dynamicLock = os_unfair_lock_s()
+
+    public static func updateDynamicMapping(enSource: TISInputSource, uaSource: TISInputSource) {
+        func getChar(source: TISInputSource, keyCode: UInt16, shift: Bool, option: Bool) -> Character? {
+            guard let layoutDataRef = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+            let layoutData = unsafeBitCast(layoutDataRef, to: CFData.self)
+            guard let layoutPtr = unsafeBitCast(CFDataGetBytePtr(layoutData), to: UnsafePointer<UCKeyboardLayout>?.self) else { return nil }
+
+            var deadKeyState: UInt32 = 0
+            var actualLength: Int = 0
+            var chars = [UniChar](repeating: 0, count: 4)
+
+            var modifierKeyState: UInt32 = 0
+            if shift { modifierKeyState |= UInt32((shiftKey >> 8) & 0xFF) }
+            if option { modifierKeyState |= UInt32((optionKey >> 8) & 0xFF) }
+
+            let err = UCKeyTranslate(
+                layoutPtr,
+                keyCode,
+                UInt16(kUCKeyActionDown),
+                modifierKeyState,
+                UInt32(LMGetKbdType()),
+                UInt32(kUCKeyTranslateNoDeadKeysBit),
+                &deadKeyState,
+                chars.count,
+                &actualLength,
+                &chars
+            )
+            if err == noErr && actualLength == 1, let scalar = UnicodeScalar(chars[0]) {
+                return Character(scalar)
+            }
+            return nil
+        }
+
+        var newEnToUa = [Character: Character]()
+        var newUaToEn = [Character: Character]()
+        var newLetterPunctEnToUa = [Character: Character]()
+        var newLetterPunctUaToEn = [Character: Character]()
+
+        for code: UInt16 in 0...127 {
+            // Normal (unshifted)
+            if let cEn = getChar(source: enSource, keyCode: code, shift: false, option: false),
+               let cUa = getChar(source: uaSource, keyCode: code, shift: false, option: false) {
+                if cEn != cUa {
+                    newEnToUa[cEn] = cUa
+                    newUaToEn[cUa] = cEn
+                    if cUa.isLetter && !cEn.isLetter {
+                        newLetterPunctEnToUa[cEn] = cUa
+                        newLetterPunctUaToEn[cUa] = cEn
+                    }
+                }
+            }
+            // Shifted
+            if let sEn = getChar(source: enSource, keyCode: code, shift: true, option: false),
+               let sUa = getChar(source: uaSource, keyCode: code, shift: true, option: false) {
+                if sEn != sUa {
+                    newEnToUa[sEn] = sUa
+                    newUaToEn[sUa] = sEn
+                    if sUa.isLetter && !sEn.isLetter {
+                        newLetterPunctEnToUa[sEn] = sUa
+                        newLetterPunctUaToEn[sUa] = sEn
+                    }
+                }
+            }
+            // Option modifier (e.g. Russian letters in Apple Ukrainian layout)
+            if let oEn = getChar(source: enSource, keyCode: code, shift: false, option: true),
+               let oUa = getChar(source: uaSource, keyCode: code, shift: false, option: true) {
+                if oEn != oUa {
+                    if newEnToUa[oEn] == nil { newEnToUa[oEn] = oUa }
+                    if newUaToEn[oUa] == nil { newUaToEn[oUa] = oEn }
+                }
+            }
+            // Shift + Option
+            if let soEn = getChar(source: enSource, keyCode: code, shift: true, option: true),
+               let soUa = getChar(source: uaSource, keyCode: code, shift: true, option: true) {
+                if soEn != soUa {
+                    if newEnToUa[soEn] == nil { newEnToUa[soEn] = soUa }
+                    if newUaToEn[soUa] == nil { newUaToEn[soUa] = soEn }
+                }
+            }
+        }
+
+        os_unfair_lock_lock(&dynamicLock)
+        dynamicEnToUa = newEnToUa
+        dynamicUaToEn = newUaToEn
+        dynamicLetterPunctEnToUa = newLetterPunctEnToUa
+        dynamicLetterPunctUaToEn = newLetterPunctUaToEn
+        os_unfair_lock_unlock(&dynamicLock)
+        print("[KeyMapping] Dynamically updated mappings via UCKeyTranslate (\(newEnToUa.count) characters)")
+    }
 
     // MARK: - EN → UA (Apple Ukrainian PC layout)
     public static let enToUaMap: [Character: Character] = [
@@ -84,6 +181,34 @@ public struct KeyMapping {
         "’": "`", "ʼ": "`"
     ]
 
+    public static func mapLetterPunctuationEnToUa(_ char: Character) -> Character? {
+        os_unfair_lock_lock(&dynamicLock)
+        let dynamic = dynamicLetterPunctEnToUa[char]
+        os_unfair_lock_unlock(&dynamicLock)
+        return dynamic ?? letterPunctuationEnToUa[char]
+    }
+
+    public static func mapLetterPunctuationUaToEn(_ char: Character) -> Character? {
+        os_unfair_lock_lock(&dynamicLock)
+        let dynamic = dynamicLetterPunctUaToEn[char]
+        os_unfair_lock_unlock(&dynamicLock)
+        return dynamic ?? letterPunctuationUaToEn[char]
+    }
+
+    public static func mapCharEnToUa(_ char: Character) -> Character {
+        os_unfair_lock_lock(&dynamicLock)
+        let dynamic = dynamicEnToUa[char]
+        os_unfair_lock_unlock(&dynamicLock)
+        return dynamic ?? enToUaMap[char] ?? char
+    }
+
+    public static func mapCharUaToEn(_ char: Character) -> Character {
+        os_unfair_lock_lock(&dynamicLock)
+        let dynamic = dynamicUaToEn[char]
+        os_unfair_lock_unlock(&dynamicLock)
+        return dynamic ?? uaToEnMap[char] ?? char
+    }
+
     // MARK: - Conversion
 
     public static func enToUa(_ text: String) -> String {
@@ -94,7 +219,7 @@ public struct KeyMapping {
             let inner = String(text.dropFirst().dropLast())
             return "\"" + enToUa(inner) + "\""
         }
-        return String(text.map { enToUaMap[$0] ?? $0 })
+        return String(text.map { mapCharEnToUa($0) })
     }
 
     public static func uaToEn(_ text: String) -> String {
@@ -104,7 +229,7 @@ public struct KeyMapping {
             let inner = String(text.dropFirst().dropLast())
             return "\"" + uaToEn(inner) + "\""
         }
-        return String(text.map { uaToEnMap[$0] ?? $0 })
+        return String(text.map { mapCharUaToEn($0) })
     }
 
     // MARK: - Script detection

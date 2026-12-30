@@ -4,6 +4,7 @@ import Carbon
 
 // Unique marker so our own CGEventTap ignores synthetic events
 let kSyntheticEventMarker: Int64 = 0x5357_4954_4348  // "SWITCH"
+let kReplayedEventMarker:  Int64 = 0x5245_504C_4159  // "REPLAY"
 
 public final class TextReplacer {
     public static let shared = TextReplacer()
@@ -15,7 +16,7 @@ public final class TextReplacer {
 
     // MARK: - Word replacement
 
-    /// Deletes `backspaceCount` characters in CURRENT layout, THEN types `newText`, THEN switches layout asynchronously.
+    /// Deletes `backspaceCount` characters in CURRENT layout, THEN types `newText`, THEN switches layout asynchronously, THEN replays buffered keystrokes.
     /// Emitting the replacement text immediately prevents transposing keystrokes typed by the user during layout switching.
     public func replaceLastWord(
         backspaceCount: Int,
@@ -24,7 +25,7 @@ public final class TextReplacer {
     ) {
         guard backspaceCount > 0, !newText.isEmpty else { return }
 
-        // Set barrier immediately so any incoming hardware events during replacement are protected
+        // Set barrier immediately so any incoming hardware events during replacement are buffered
         KeyboardMonitor.isReplacing = true
 
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
@@ -33,23 +34,21 @@ public final class TextReplacer {
                 return
             }
 
-            defer {
-                usleep(8_000)
-                KeyboardMonitor.isReplacing = false
-            }
-
             // 1. Delete the incorrect word FIRST
             self.emitBackspaces(count: backspaceCount)
 
             // 2. Small settling delay after deleting
-            usleep(4_000)
+            usleep(3_000)
 
             // 3. Type the clean, converted text immediately via direct Unicode string
             self.emitString(newText)
 
-            // 4. Switch layout on the main thread for subsequent user typing
+            // 4. Switch layout on the main thread, replay any buffered keystrokes, and release barrier
             DispatchQueue.main.async {
                 LayoutManager.shared.switchTo(language: targetLanguage)
+                usleep(4_000)
+                KeyboardMonitor.shared.flushBufferedEvents()
+                KeyboardMonitor.isReplacing = false
             }
         }
     }
